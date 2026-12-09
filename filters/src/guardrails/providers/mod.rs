@@ -75,6 +75,7 @@ impl GuardResult {
     /// Returns the status label written to [`FilterResultSet`].
     ///
     /// [`FilterResultSet`]: praxis_filter::FilterResultSet
+    #[cfg(test)]
     pub fn status_label(&self) -> &'static str {
         match self {
             Self::Pass => "passed",

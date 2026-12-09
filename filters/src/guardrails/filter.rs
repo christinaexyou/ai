@@ -3,7 +3,12 @@
 
 //! [`AiGuardrailsFilter`] implementation and `HttpFilter` trait impl.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -11,7 +16,8 @@ use bytes::Bytes;
 use praxis_ai_apis::openai::{local_tool_guardrail_messages, record_local_tool_guardrail_failure};
 use praxis_ai_apis::{
     guardrail_messages::{
-        GuardrailMessageDirection, GuardrailTextLocations, extract_with_locations, redact_native_body,
+        GuardrailMessageDirection, GuardrailMessageExtractError, GuardrailTextLocations, extract_with_locations,
+        is_supported_guardrail_operation, redact_native_body,
     },
     json_body::{MAX_JSON_BODY_BYTES, replace_json_body, serialize_json_body_capped},
     openai::{ChatCompletionsOperation, chat_completions_operation_specs},
@@ -25,14 +31,15 @@ use praxis_core::{
 #[cfg(test)]
 use praxis_filter::parse_filter_config;
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, FilterPipeline, HttpFilter, HttpFilterContext, IterationState,
-    Rejection, SubrequestRuntime,
+    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
+    HttpFilterContext, IterationState, Rejection, SubrequestRuntime,
 };
 use serde::Deserialize;
 
 use super::{
-    config::{AiGuardrailsConfig, PhaseConfig, ProviderType},
+    config::{AiGuardrailsConfig, PhaseConfig, ProviderType, SelectionMode},
     providers::{GuardCalloutRuntime, GuardPhase, GuardResult, MessageRedaction, nemo},
+    selection::GuardrailSelection,
 };
 
 /// Maximum request body size to buffer (1 MiB).
@@ -52,6 +59,75 @@ pub(super) enum ResponseScreening {
     ScreenStructured,
     /// The response is not model output and is forwarded unevaluated.
     Skip,
+}
+
+// -----------------------------------------------------------------------------
+// Runtime State
+// -----------------------------------------------------------------------------
+
+/// Compiled runtime for one bound guardrail provider.
+struct BoundProvider {
+    /// Configured `NeMo` provider (owns shared `CachedClusterTls`, rotating
+    /// token, and sub-request client).
+    provider: nemo::NemoProvider,
+    /// Prebuilt outbound filter chain exclusively owned by this provider entry.
+    outbound: Arc<FilterPipeline>,
+    /// Per-callout deadline derived from the provider configuration.
+    callout_timeout: Duration,
+}
+
+/// Compiled catalog check entry.
+enum CompiledCatalogCheck {
+    /// Active check backed by a named provider in [`CatalogRuntime::providers`].
+    Active {
+        /// Index into [`CatalogRuntime::providers`].
+        provider_index: usize,
+        /// Optional per-check `NeMo` `config_ids` override.
+        config_ids: Option<Vec<String>>,
+        /// Phases evaluated by this check.
+        phase: PhaseConfig,
+        /// Optional per-check timeout override.
+        timeout: Option<Duration>,
+    },
+    /// Closed/unavailable check; selecting it fails closed (`403 guardrail_unavailable`).
+    Unavailable,
+}
+
+/// Unified catalog runtime state (handles both normalized single-provider YAML
+/// via [`SelectionMode::Static`] and explicit catalogs via [`SelectionMode::Dynamic`]).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "tracks independently enabled guardrail phases across catalog checks"
+)]
+struct CatalogRuntime {
+    /// Whether checks are selected statically (`Static`) or from `GuardrailSelection` (`Dynamic`).
+    selection_mode: SelectionMode,
+    /// Named providers normalized into an indexed table.
+    providers: Vec<BoundProvider>,
+    /// Ordered checks in YAML declaration order (deterministic forward order).
+    checks: Vec<CompiledCatalogCheck>,
+    /// O(1) allowlist index mapping check ID -> index into `checks`.
+    check_index: HashMap<String, usize>,
+    /// Whether any active check enables `phase.request`.
+    any_request_phase: bool,
+    /// Whether any active check enables `phase.response`.
+    any_response_phase: bool,
+    /// Whether any active check enables `phase.tool_results`.
+    any_tool_results_phase: bool,
+}
+
+/// Validated per-request catalog selection persisted in `ctx.filter_state` so
+/// `on_request`, `on_response`, and `on_response_body` observe the exact
+/// validated check list without re-validating.
+#[derive(Debug, Clone)]
+struct ActiveCatalogSelection {
+    /// Sorted indices into `CatalogRuntime::checks` (deterministic forward order).
+    indices: Vec<usize>,
+    /// Whether at least one selected check has `phase.response == true`.
+    has_response: bool,
+    /// Per-request response-phase decision (kept inside this struct because
+    /// `ctx.insert_filter_state` stores a single state value per filter).
+    screening: ResponseScreening,
 }
 
 // -----------------------------------------------------------------------------
@@ -187,49 +263,123 @@ pub(super) enum ResponseScreening {
 ///       tool_results: false
 /// ```
 pub struct AiGuardrailsFilter {
-    /// Guard provider instance.
-    provider: nemo::NemoProvider,
-    /// Which phases to evaluate.
-    phase: PhaseConfig,
-    /// Prebuilt outbound filter chain for provider callouts.
-    outbound: Arc<FilterPipeline>,
-    /// Per-callout deadline derived from the provider configuration.
-    callout_timeout: std::time::Duration,
+    /// Unified catalog runtime (static for normalized single-provider YAML,
+    /// dynamic for explicit catalog YAML).
+    runtime: CatalogRuntime,
     /// Chosen verdict for tests that must not call `NeMo`.
     #[cfg(test)]
     scripted_verdict: Option<GuardResult>,
 }
 
 impl AiGuardrailsFilter {
-    /// Build a filter from parsed config, a bound outbound chain, and a
-    /// shared sub-request client.
+    /// Build a filter from parsed config, resolving all outbound chains through
+    /// `binding_ctx` and sharing `client`.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] if config parsing or provider validation fails.
-    pub(crate) fn build(
+    /// Returns [`FilterError`] if config, provider, or chain binding validation fails.
+    pub(crate) fn build_with_binding(
         config: AiGuardrailsConfig,
-        outbound: Arc<FilterPipeline>,
-        client: SubRequestClient,
+        binding_ctx: &ChainBindingContext<'_>,
+        client: &SubRequestClient,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        #[cfg(not(feature = "openai-responses"))]
-        if config.phase.tool_results {
-            return Err("ai_guardrails: phase.tool_results requires the openai-responses feature".into());
+        Self::build_catalog(
+            config,
+            |chain_ref| binding_ctx.bind_chain(chain_ref).map(Arc::new),
+            client,
+        )
+    }
+
+    /// Build a unified catalog runtime, binding a dedicated outbound pipeline per
+    /// named provider entry so every provider is visited independently by
+    /// `visit_nested_pipelines` and shares TLS/token material across its checks.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compiles providers, check allowlist, and phase flags in one pass"
+    )]
+    fn build_catalog<F>(
+        config: AiGuardrailsConfig,
+        mut bind_chain: F,
+        client: &SubRequestClient,
+    ) -> Result<Box<dyn HttpFilter>, FilterError>
+    where
+        F: FnMut(&praxis_core::config::ChainRef) -> Result<Arc<FilterPipeline>, FilterError>,
+    {
+        let mut providers = Vec::with_capacity(config.providers.len());
+        let mut provider_indices = HashMap::with_capacity(config.providers.len());
+
+        for (name, provider_cfg) in config.providers {
+            let chain_ref = provider_cfg
+                .outbound_chain
+                .as_ref()
+                .unwrap_or(&config.default_outbound_chain);
+            let outbound = bind_chain(chain_ref)?;
+            let (provider, callout_timeout) = match provider_cfg.provider_type {
+                ProviderType::Nemo => {
+                    let provider = nemo::NemoProvider::from_config(&provider_cfg.config, client.clone())?;
+                    let timeout = provider.callout_timeout();
+                    (provider, timeout)
+                },
+            };
+            let idx = providers.len();
+            providers.push(BoundProvider {
+                provider,
+                outbound,
+                callout_timeout,
+            });
+            provider_indices.insert(name, idx);
         }
 
-        let (provider, callout_timeout) = match config.provider.provider_type {
-            ProviderType::Nemo => {
-                let provider = nemo::NemoProvider::from_config(&config.provider.config, client)?;
-                let timeout = provider.callout_timeout();
-                (provider, timeout)
-            },
-        };
+        let mut checks = Vec::with_capacity(config.checks.len());
+        let mut check_index = HashMap::with_capacity(config.checks.len());
+        let mut any_request_phase = false;
+        let mut any_response_phase = false;
+        let mut any_tool_results_phase = false;
+
+        for check in config.checks {
+            let idx = checks.len();
+            let compiled = if check.unavailable {
+                CompiledCatalogCheck::Unavailable
+            } else {
+                let provider_ref = check.provider_ref.as_deref().ok_or_else(|| -> FilterError {
+                    format!("ai_guardrails: check '{}' missing provider_ref", check.id).into()
+                })?;
+                let &provider_index = provider_indices.get(provider_ref).ok_or_else(|| -> FilterError {
+                    format!(
+                        "ai_guardrails: check '{}' references unknown provider '{provider_ref}'",
+                        check.id
+                    )
+                    .into()
+                })?;
+                let phase = check.phase.unwrap_or_default();
+                #[cfg(not(feature = "openai-responses"))]
+                if phase.tool_results {
+                    return Err("ai_guardrails: phase.tool_results requires the openai-responses feature".into());
+                }
+                any_request_phase |= phase.request;
+                any_response_phase |= phase.response;
+                any_tool_results_phase |= phase.tool_results;
+                CompiledCatalogCheck::Active {
+                    provider_index,
+                    config_ids: check.config_ids,
+                    phase,
+                    timeout: check.timeout_ms.map(Duration::from_millis),
+                }
+            };
+            check_index.insert(check.id, idx);
+            checks.push(compiled);
+        }
 
         Ok(Box::new(Self {
-            provider,
-            phase: config.phase,
-            outbound,
-            callout_timeout,
+            runtime: CatalogRuntime {
+                selection_mode: config.selection_mode,
+                providers,
+                checks,
+                check_index,
+                any_request_phase,
+                any_response_phase,
+                any_tool_results_phase,
+            },
             #[cfg(test)]
             scripted_verdict: None,
         }))
@@ -249,7 +399,7 @@ impl AiGuardrailsFilter {
     #[cfg(test)]
     pub(crate) fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         let client = crate::isolated_subrequest_client(4);
-        Self::from_config_with_client(config, client)
+        Self::from_config_with_client(config, &client)
     }
 
     /// Create a filter using the shared [`SubRequestClient`].
@@ -260,11 +410,10 @@ impl AiGuardrailsFilter {
     #[cfg(test)]
     pub(crate) fn from_config_with_client(
         config: &serde_yaml::Value,
-        client: SubRequestClient,
+        client: &SubRequestClient,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
         let cfg: AiGuardrailsConfig = parse_filter_config("ai_guardrails", config)?;
-        let outbound = test_outbound_chain()?;
-        Self::build(cfg, outbound, client)
+        Self::build_catalog(cfg, |_| test_outbound_chain(), client)
     }
 
     /// Test-only constructor so fail-closed redaction can be exercised
@@ -276,21 +425,45 @@ impl AiGuardrailsFilter {
         let client = crate::isolated_subrequest_client(4);
         let config = serde_yaml::from_str("endpoint: \"http://127.0.0.1:9/v1/checks\"")
             .map_err(|error| -> FilterError { format!("ai_guardrails (nemo): {error}").into() })?;
+        let any_request_phase = phase.request;
+        let any_response_phase = phase.response;
+        let any_tool_results_phase = phase.tool_results;
+        let mut check_index = HashMap::new();
+        check_index.insert("default".to_owned(), 0);
         Ok(Self {
-            provider: nemo::NemoProvider::from_config(&config, client)?,
-            phase,
-            outbound: test_outbound_chain()?,
-            callout_timeout: std::time::Duration::from_secs(5),
+            runtime: CatalogRuntime {
+                selection_mode: SelectionMode::Static,
+                providers: vec![BoundProvider {
+                    provider: nemo::NemoProvider::from_config(&config, client)?,
+                    outbound: test_outbound_chain()?,
+                    callout_timeout: Duration::from_secs(5),
+                }],
+                checks: vec![CompiledCatalogCheck::Active {
+                    provider_index: 0,
+                    config_ids: None,
+                    phase,
+                    timeout: None,
+                }],
+                check_index,
+                any_request_phase,
+                any_response_phase,
+                any_tool_results_phase,
+            },
             scripted_verdict: Some(verdict),
         })
     }
 
     /// Capture downstream identity, nesting, deadline, and the bound chain for a callout.
-    fn callout_runtime(&self, ctx: &HttpFilterContext<'_>) -> GuardCalloutRuntime<'_> {
+    fn callout_runtime<'a>(
+        ctx: &HttpFilterContext<'_>,
+        provider: &'a BoundProvider,
+        timeout_override: Option<Duration>,
+    ) -> GuardCalloutRuntime<'a> {
         let now = Instant::now();
+        let timeout = timeout_override.unwrap_or(provider.callout_timeout);
         let deadline = effective_callout_deadline(
             now,
-            self.callout_timeout,
+            timeout,
             ctx.extensions.get::<IterationState>().map(IterationState::deadline),
         );
 
@@ -298,23 +471,40 @@ impl AiGuardrailsFilter {
             downstream: SubrequestRuntime::from_context(ctx),
             depth: subrequest_depth(ctx),
             deadline,
-            outbound: &self.outbound,
+            outbound: &provider.outbound,
         }
     }
 
     /// Apply a scripted test verdict, or call the configured `NeMo` provider.
-    async fn evaluate(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards provider, phase, runtime, native-text flag, and catalog overrides"
+    )]
+    async fn evaluate_provider(
         &self,
+        provider: &BoundProvider,
         messages: Vec<serde_json::Value>,
         phase: GuardPhase,
         runtime: &GuardCalloutRuntime<'_>,
         native_text: bool,
+        config_ids_override: Option<&[String]>,
+        timeout_override: Option<Duration>,
     ) -> Result<GuardResult, FilterError> {
         #[cfg(test)]
         if let Some(verdict) = &self.scripted_verdict {
             return Ok(verdict.clone());
         }
-        self.provider.evaluate(messages, phase, runtime, native_text).await
+        provider
+            .provider
+            .evaluate_with_overrides(
+                messages,
+                phase,
+                runtime,
+                native_text,
+                config_ids_override,
+                timeout_override,
+            )
+            .await
     }
 
     /// Evaluate the local result suffix and leave terminal response ownership
@@ -323,10 +513,24 @@ impl AiGuardrailsFilter {
     async fn evaluate_local_tool_results(
         &self,
         ctx: &mut HttpFilterContext<'_>,
+        provider: &BoundProvider,
         messages: Vec<serde_json::Value>,
+        config_ids_override: Option<&[String]>,
+        timeout_override: Option<Duration>,
     ) -> Result<FilterAction, FilterError> {
-        let runtime = self.callout_runtime(ctx);
-        match self.evaluate(messages, GuardPhase::Request, &runtime, false).await {
+        let runtime = Self::callout_runtime(ctx, provider, timeout_override);
+        match self
+            .evaluate_provider(
+                provider,
+                messages,
+                GuardPhase::Request,
+                &runtime,
+                false,
+                config_ids_override,
+                timeout_override,
+            )
+            .await
+        {
             Ok(result) => record_local_tool_verdict(ctx, result),
             Err(error) => {
                 tracing::error!(%error, phase = "tool_results", "ai_guardrails: evaluation failed");
@@ -334,11 +538,485 @@ impl AiGuardrailsFilter {
             },
         }
     }
+
+    /// Validate a [`GuardrailSelection`] against `catalog`, returning check
+    /// indices sorted in deterministic forward catalog order.
+    fn resolve_catalog_selection(
+        catalog: &CatalogRuntime,
+        selection: &GuardrailSelection,
+    ) -> Result<Vec<usize>, Rejection> {
+        let mut indices = Vec::with_capacity(selection.len());
+        for id in selection.check_ids() {
+            let Some(&idx) = catalog.check_index.get(id) else {
+                tracing::warn!(check_id = %id, "ai_guardrails: selected guardrail check is not in catalog");
+                return Err(guardrail_unavailable_rejection());
+            };
+            match catalog.checks.get(idx) {
+                Some(CompiledCatalogCheck::Active { .. }) => indices.push(idx),
+                Some(CompiledCatalogCheck::Unavailable) | None => {
+                    tracing::warn!(check_id = %id, "ai_guardrails: selected guardrail check is marked unavailable");
+                    return Err(guardrail_unavailable_rejection());
+                },
+            }
+        }
+        indices.sort_unstable();
+        Ok(indices)
+    }
+
+    /// Execute request-body handling across the unified catalog runtime.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates selection, wire format, streaming gate, and sequential checks"
+    )]
+    #[expect(
+        clippy::allow_attributes,
+        reason = "cognitive_complexity only fires when tracing's log feature is enabled"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "tracing macros expand larger when tracing's log feature is enabled"
+    )]
+    async fn on_request_body_catalog(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+    ) -> Result<FilterAction, FilterError> {
+        let catalog = &self.runtime;
+        let is_bodyless = body.as_ref().is_none_or(Bytes::is_empty);
+
+        let indices = match catalog.selection_mode {
+            SelectionMode::Static => {
+                if is_bodyless {
+                    return Ok(FilterAction::Continue);
+                }
+                if !catalog.any_request_phase && !catalog.any_response_phase && !catalog.any_tool_results_phase {
+                    return Ok(FilterAction::Continue);
+                }
+                vec![0]
+            },
+            SelectionMode::Dynamic => {
+                if is_bodyless {
+                    if let Some(selection) = ctx.extensions.get::<GuardrailSelection>()
+                        && let Err(rejection) = Self::resolve_catalog_selection(catalog, selection)
+                    {
+                        set_verdict(ctx, "guardrail_unavailable")?;
+                        return Ok(FilterAction::Reject(rejection));
+                    }
+                    ctx.insert_filter_state(ActiveCatalogSelection {
+                        indices: Vec::new(),
+                        has_response: false,
+                        screening: ResponseScreening::Skip,
+                    });
+                    return Ok(FilterAction::Continue);
+                }
+
+                let Some(selection) = ctx.extensions.get::<GuardrailSelection>() else {
+                    tracing::error!(
+                        "ai_guardrails: catalog mode requires GuardrailSelection extension (fail closed)"
+                    );
+                    set_verdict(ctx, "error")?;
+                    return Ok(FilterAction::Reject(json_rejection(
+                        500,
+                        "Guardrail selection state is missing",
+                        "guardrail_error",
+                        "selection_missing",
+                    )));
+                };
+
+                match Self::resolve_catalog_selection(catalog, selection) {
+                    Ok(indices) => indices,
+                    Err(rejection) => {
+                        set_verdict(ctx, "guardrail_unavailable")?;
+                        return Ok(FilterAction::Reject(rejection));
+                    },
+                }
+            },
+        };
+
+        if indices.is_empty() {
+            ctx.insert_filter_state(ActiveCatalogSelection {
+                indices,
+                has_response: false,
+                screening: ResponseScreening::Skip,
+            });
+            return Ok(FilterAction::Continue);
+        }
+
+        let mut has_request = false;
+        let mut has_response = false;
+        #[cfg(feature = "openai-responses")]
+        let mut has_tool_results = false;
+        for &idx in &indices {
+            if let Some(CompiledCatalogCheck::Active { phase, .. }) = catalog.checks.get(idx) {
+                has_request |= phase.request;
+                has_response |= phase.response;
+                #[cfg(feature = "openai-responses")]
+                {
+                    has_tool_results |= phase.tool_results;
+                }
+            }
+        }
+
+        let Some(bytes) = body.as_ref() else {
+            ctx.insert_filter_state(ActiveCatalogSelection {
+                indices,
+                has_response: false,
+                screening: ResponseScreening::Skip,
+            });
+            return Ok(FilterAction::Continue);
+        };
+
+        let screening = if has_response {
+            if !supports_chat_redaction(ctx) && requests_structured_output(bytes) {
+                ResponseScreening::ScreenStructured
+            } else {
+                ResponseScreening::Screen
+            }
+        } else {
+            ResponseScreening::Skip
+        };
+
+        ctx.insert_filter_state(ActiveCatalogSelection {
+            indices: indices.clone(),
+            has_response,
+            screening,
+        });
+
+        #[cfg(feature = "openai-responses")]
+        if has_tool_results {
+            match local_tool_guardrail_messages(&ctx.extensions, DEFAULT_MAX_BODY_BYTES) {
+                Ok(messages) if !messages.is_empty() => {
+                    for &idx in &indices {
+                        let Some(CompiledCatalogCheck::Active {
+                            provider_index,
+                            config_ids,
+                            phase,
+                            timeout,
+                        }) = catalog.checks.get(idx)
+                        else {
+                            continue;
+                        };
+                        if !phase.tool_results {
+                            continue;
+                        }
+                        let Some(provider) = catalog.providers.get(*provider_index) else {
+                            return Err("ai_guardrails: catalog provider index out of bounds".into());
+                        };
+                        let action = self
+                            .evaluate_local_tool_results(
+                                ctx,
+                                provider,
+                                messages.clone(),
+                                config_ids.as_deref(),
+                                *timeout,
+                            )
+                            .await?;
+                        if !matches!(action, FilterAction::Continue) {
+                            return Ok(action);
+                        }
+                    }
+                    return Ok(FilterAction::Continue);
+                },
+                Err(error) => {
+                    return record_local_tool_evaluation_failure(ctx, &error.to_string());
+                },
+                Ok(_) => {},
+            }
+        }
+
+        // Dynamic catalog mode enforces wire-format isolation with an explicit 422
+        // before calling NeMo or dialing any upstream model.
+        let operation = match catalog.selection_mode {
+            SelectionMode::Dynamic => match ctx.extensions.get::<AiOperationMatch>().copied() {
+                Some(op) if is_supported_guardrail_operation(op) => Some(op),
+                _ => {
+                    tracing::warn!("ai_guardrails: selected guardrails cannot screen unsupported API operation");
+                    set_verdict(ctx, "unsupported_operation")?;
+                    return Ok(FilterAction::Reject(unsupported_operation_rejection()));
+                },
+            },
+            SelectionMode::Static => ctx.extensions.get::<AiOperationMatch>().copied(),
+        };
+
+        if !has_request {
+            if has_response {
+                match requests_streaming(bytes) {
+                    Ok(true) => {
+                        return Ok(FilterAction::Reject(
+                            Rejection::status(422).with_body(STREAMING_RESPONSE_GUARDRAIL_ERROR),
+                        ));
+                    },
+                    Ok(false) => {},
+                    Err(_) => return Ok(FilterAction::Reject(Rejection::status(400))),
+                }
+            }
+            return Ok(FilterAction::Continue);
+        }
+
+        let request = parse_request(bytes)?;
+        if has_response && stream_requested(request.stream.as_ref()) {
+            return Ok(FilterAction::Reject(
+                Rejection::status(422).with_body(STREAMING_RESPONSE_GUARDRAIL_ERROR),
+            ));
+        }
+
+        let operation = operation.ok_or_else(|| -> FilterError {
+            "ai_guardrails: request extraction requires an ai_operation match".into()
+        })?;
+
+        // Execute selected Input checks in deterministic forward catalog order,
+        // short-circuiting on first block or error and propagating redactions.
+        let is_chat = supports_chat_redaction(ctx);
+        let mut cached_extract: Option<(Vec<serde_json::Value>, GuardrailTextLocations)> = None;
+        let mut any_redacted = false;
+
+        for &idx in &indices {
+            let Some(CompiledCatalogCheck::Active {
+                provider_index,
+                config_ids,
+                phase,
+                timeout,
+            }) = catalog.checks.get(idx)
+            else {
+                continue;
+            };
+            if !phase.request {
+                continue;
+            }
+            let Some(provider) = catalog.providers.get(*provider_index) else {
+                return Err("ai_guardrails: catalog provider index out of bounds".into());
+            };
+
+            if cached_extract.is_none() {
+                let current_bytes = body
+                    .as_ref()
+                    .ok_or_else(|| -> FilterError { "ai_guardrails: missing request body".into() })?;
+                match extract_with_locations(operation, GuardrailMessageDirection::Request, current_bytes) {
+                    Ok(extracted) => cached_extract = Some(extracted),
+                    Err(GuardrailMessageExtractError::UnsupportedOperation { .. })
+                        if catalog.selection_mode == SelectionMode::Dynamic =>
+                    {
+                        set_verdict(ctx, "unsupported_operation")?;
+                        return Ok(FilterAction::Reject(unsupported_operation_rejection()));
+                    },
+                    Err(error) => return Err(format!("ai_guardrails: {error}").into()),
+                }
+            }
+
+            let Some((messages, locations)) = cached_extract.as_ref() else {
+                return Err("ai_guardrails: missing extracted request messages".into());
+            };
+            let runtime = Self::callout_runtime(ctx, provider, *timeout);
+            let result = Box::pin(self.evaluate_provider(
+                provider,
+                messages.clone(),
+                GuardPhase::Request,
+                &runtime,
+                !is_chat,
+                config_ids.as_deref(),
+                *timeout,
+            ))
+            .await?;
+
+            match result {
+                GuardResult::Pass => {},
+                GuardResult::Block { reason } => {
+                    let verdict = "blocked";
+                    set_verdict(ctx, verdict)?;
+                    return Ok(enforce_block(body, reason, GuardPhase::Request, verdict));
+                },
+                GuardResult::Redact { replacements, reason } => {
+                    tracing::warn!(verdict = "redacted", phase = "request", %reason, "ai_guardrails: verdict");
+                    if let Err(rejection) =
+                        apply_redaction_checked(ctx, body, replacements, GuardPhase::Request, locations)
+                    {
+                        set_verdict(ctx, "redacted")?;
+                        return Ok(rejection);
+                    }
+                    any_redacted = true;
+                    // Re-extract before the next check so it screens the redacted text.
+                    cached_extract = None;
+                },
+            }
+        }
+
+        let final_verdict = if any_redacted { "redacted" } else { "passed" };
+        set_verdict(ctx, final_verdict)?;
+        tracing::debug!(verdict = final_verdict, phase = "request", "ai_guardrails: verdict");
+        Ok(FilterAction::Continue)
+    }
+
+    /// Execute response-body handling in deterministic forward catalog order,
+    /// withholding all unvetted bytes until every selected Output check completes.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps sequential response evaluation and fail-closed mapping together"
+    )]
+    #[expect(
+        clippy::allow_attributes,
+        reason = "cognitive_complexity only fires when tracing's log feature is enabled"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "tracing macros expand larger when tracing's log feature is enabled"
+    )]
+    fn on_response_body_catalog(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+    ) -> Result<FilterAction, FilterError> {
+        let catalog = &self.runtime;
+        let indices = if let Some(active) = ctx.get_filter_state::<ActiveCatalogSelection>().cloned() {
+            if !active.has_response || active.screening == ResponseScreening::Skip {
+                return Ok(FilterAction::Continue);
+            }
+            active.indices
+        } else if catalog.selection_mode == SelectionMode::Static && catalog.any_response_phase {
+            if response_screening(ctx) == Some(ResponseScreening::Skip) {
+                return Ok(FilterAction::Continue);
+            }
+            vec![0]
+        } else {
+            return Ok(FilterAction::Continue);
+        };
+
+        if !matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. }) {
+            tracing::debug!("ai_guardrails: skipping response-phase evaluation (body not buffered)");
+            return Ok(FilterAction::Continue);
+        }
+
+        if body.as_ref().is_none_or(Bytes::is_empty) {
+            return Ok(FilterAction::Continue);
+        }
+
+        let Some(operation) = ctx.extensions.get::<AiOperationMatch>().copied() else {
+            tracing::error!("ai_guardrails: response extraction requires an ai_operation match");
+            replace_body_with_error(
+                body,
+                "Guardrail evaluation failed: missing operation identity",
+                "guardrail_error",
+                "evaluation_failed",
+            );
+            return Ok(FilterAction::Continue);
+        };
+
+        let is_chat = supports_chat_redaction(ctx);
+        let handle = tokio::runtime::Handle::current();
+        let mut cached_extract: Option<(Vec<serde_json::Value>, GuardrailTextLocations)> = None;
+        let mut any_redacted = false;
+
+        for &idx in &indices {
+            let Some(CompiledCatalogCheck::Active {
+                provider_index,
+                config_ids,
+                phase,
+                timeout,
+            }) = catalog.checks.get(idx)
+            else {
+                continue;
+            };
+            if !phase.response {
+                continue;
+            }
+            let Some(provider) = catalog.providers.get(*provider_index) else {
+                replace_body_with_error(
+                    body,
+                    "Guardrail evaluation failed: invalid provider configuration",
+                    "guardrail_error",
+                    "evaluation_failed",
+                );
+                return Ok(FilterAction::Continue);
+            };
+
+            if cached_extract.is_none() {
+                let Some(current_bytes) = body.as_ref() else {
+                    replace_body_with_error(
+                        body,
+                        "Guardrail evaluation failed: missing response body",
+                        "guardrail_error",
+                        "evaluation_failed",
+                    );
+                    return Ok(FilterAction::Continue);
+                };
+                match extract_with_locations(operation, GuardrailMessageDirection::Response, current_bytes) {
+                    Ok(extracted) => cached_extract = Some(extracted),
+                    Err(error) => {
+                        tracing::error!(%error, "ai_guardrails: response-phase extraction failed");
+                        replace_body_with_error(
+                            body,
+                            &format!("Guardrail evaluation failed: ai_guardrails: {error}"),
+                            "guardrail_error",
+                            "evaluation_failed",
+                        );
+                        return Ok(FilterAction::Continue);
+                    },
+                }
+            }
+
+            let Some((messages, locations)) = cached_extract.as_ref() else {
+                replace_body_with_error(
+                    body,
+                    "Guardrail evaluation failed: missing extracted response messages",
+                    "guardrail_error",
+                    "evaluation_failed",
+                );
+                return Ok(FilterAction::Continue);
+            };
+
+            let runtime = Self::callout_runtime(ctx, provider, *timeout);
+            let result = tokio::task::block_in_place(|| {
+                handle.block_on(self.evaluate_provider(
+                    provider,
+                    messages.clone(),
+                    GuardPhase::Response,
+                    &runtime,
+                    !is_chat,
+                    config_ids.as_deref(),
+                    *timeout,
+                ))
+            });
+
+            match result {
+                Ok(GuardResult::Pass) => {},
+                Ok(GuardResult::Block { reason }) => {
+                    set_verdict(ctx, "blocked")?;
+                    return Ok(enforce_block(body, reason, GuardPhase::Response, "blocked"));
+                },
+                Ok(GuardResult::Redact { replacements, reason }) => {
+                    tracing::warn!(verdict = "redacted", phase = "response", %reason, "ai_guardrails: verdict");
+                    if let Err(action) =
+                        apply_redaction_checked(ctx, body, replacements, GuardPhase::Response, locations)
+                    {
+                        set_verdict(ctx, "redacted")?;
+                        return Ok(action);
+                    }
+                    any_redacted = true;
+                    // Re-extract before the next Output check so it screens the redacted text.
+                    cached_extract = None;
+                },
+                Err(error) => {
+                    tracing::error!(%error, "ai_guardrails: response-phase evaluation failed");
+                    replace_body_with_error(
+                        body,
+                        &format!("Guardrail evaluation failed: {error}"),
+                        "guardrail_error",
+                        "evaluation_failed",
+                    );
+                    return Ok(FilterAction::Continue);
+                },
+            }
+        }
+
+        let final_verdict = if any_redacted { "redacted" } else { "passed" };
+        set_verdict(ctx, final_verdict)?;
+        tracing::debug!(verdict = final_verdict, phase = "response", "ai_guardrails: verdict");
+        Ok(FilterAction::Continue)
+    }
 }
 
 #[cfg(test)]
 /// Build a permissive, minimal outbound pipeline for direct unit tests.
-fn test_outbound_chain() -> Result<Arc<FilterPipeline>, FilterError> {
+pub(super) fn test_outbound_chain() -> Result<Arc<FilterPipeline>, FilterError> {
     use praxis_core::config::FilterEntry;
     use praxis_filter::FilterRegistry;
 
@@ -350,7 +1028,6 @@ fn test_outbound_chain() -> Result<Arc<FilterPipeline>, FilterError> {
     Ok(Arc::new(pipeline))
 }
 
-#[expect(clippy::too_many_lines, reason = "implements the complete filter lifecycle")]
 #[async_trait]
 impl HttpFilter for AiGuardrailsFilter {
     fn name(&self) -> &'static str {
@@ -358,23 +1035,38 @@ impl HttpFilter for AiGuardrailsFilter {
     }
 
     fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
-        if let Some(pipeline) = Arc::get_mut(&mut self.outbound) {
-            visitor(pipeline);
-        } else {
-            debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
+        for provider in &mut self.runtime.providers {
+            if let Some(pipeline) = Arc::get_mut(&mut provider.outbound) {
+                visitor(pipeline);
+            } else {
+                debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
+            }
         }
     }
 
-    fn referenced_files(&self) -> Vec<std::path::PathBuf> {
-        self.outbound.referenced_files()
+    fn referenced_files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for provider in &self.runtime.providers {
+            files.extend(provider.outbound.referenced_files());
+            files.extend(provider.provider.referenced_files().iter().cloned());
+        }
+        files
     }
 
     fn apply_insecure_options(&self, options: &InsecureOptions) {
-        self.outbound.apply_insecure_options(options);
+        for provider in &self.runtime.providers {
+            provider.outbound.apply_insecure_options(options);
+        }
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        if self.phase.response {
+        let should_request_identity = match self.runtime.selection_mode {
+            SelectionMode::Static => self.runtime.any_response_phase,
+            SelectionMode::Dynamic => ctx
+                .get_filter_state::<ActiveCatalogSelection>()
+                .is_some_and(|selection| selection.has_response),
+        };
+        if should_request_identity {
             ctx.request_headers_to_set.push((
                 http::header::ACCEPT_ENCODING,
                 http::HeaderValue::from_static("identity"),
@@ -383,13 +1075,27 @@ impl HttpFilter for AiGuardrailsFilter {
         Ok(FilterAction::Continue)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "evaluates response-mode gate, encoding/SSE rejection, and StreamBuffer upgrade"
+    )]
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        if !self.phase.response {
+        let response_enabled = match self.runtime.selection_mode {
+            SelectionMode::Static => self.runtime.any_response_phase,
+            SelectionMode::Dynamic => ctx
+                .get_filter_state::<ActiveCatalogSelection>()
+                .is_some_and(|selection| selection.has_response),
+        };
+        if !response_enabled {
             return Ok(FilterAction::Continue);
         }
 
         if !response_is_model_output(ctx) {
-            ctx.insert_filter_state(ResponseScreening::Skip);
+            if let Some(active) = ctx.get_filter_state_mut::<ActiveCatalogSelection>() {
+                active.screening = ResponseScreening::Skip;
+            } else {
+                ctx.insert_filter_state(ResponseScreening::Skip);
+            }
             return Ok(FilterAction::Continue);
         }
 
@@ -423,9 +1129,14 @@ impl HttpFilter for AiGuardrailsFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        if self.phase.request {
+        if self.runtime.any_request_phase {
             BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
-        } else if self.phase.response || self.phase.tool_results {
+        } else if self.runtime.any_response_phase
+            || self.runtime.any_tool_results_phase
+            || self.runtime.selection_mode == SelectionMode::Dynamic
+        {
+            // Dynamic catalog mode always opts into pre-read EOS so GuardrailSelection
+            // is validated even when all checks are response-only or unavailable.
             BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
         } else {
             BodyAccess::None
@@ -433,20 +1144,26 @@ impl HttpFilter for AiGuardrailsFilter {
     }
 
     fn request_body_mode(&self) -> BodyMode {
-        if self.phase.request {
+        if self.runtime.any_request_phase {
             BodyMode::StreamBuffer {
                 max_bytes: Some(DEFAULT_MAX_BODY_BYTES),
             }
-        } else if self.phase.response {
+        } else if self.runtime.any_response_phase {
             // Response-only guardrails buffer every request up to `MAX_JSON_BODY_BYTES`
             // before forwarding to inspect `stream`. They do not deserialize request messages.
             BodyMode::StreamBuffer {
                 max_bytes: Some(MAX_JSON_BODY_BYTES),
             }
-        } else {
+        } else if self.runtime.any_tool_results_phase {
             // Tool-result evaluation reads canonical Responses state at EOS;
             // it must not impose the Chat request body's 1 MiB buffer cap on
             // the surrounding IRR step.
+            BodyMode::Stream
+        } else if self.runtime.selection_mode == SelectionMode::Dynamic {
+            BodyMode::StreamBuffer {
+                max_bytes: Some(DEFAULT_MAX_BODY_BYTES),
+            }
+        } else {
             BodyMode::Stream
         }
     }
@@ -460,82 +1177,11 @@ impl HttpFilter for AiGuardrailsFilter {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
-
-        if self.phase.response && body.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
-            ctx.insert_filter_state(ResponseScreening::Screen);
-        }
-
-        // Local tool-result checks can return early, so record the response
-        // format before evaluating that path. Chat redaction does not use it.
-        if self.phase.response && !supports_chat_redaction(ctx) && body.as_ref().is_some_and(requests_structured_output)
-        {
-            ctx.insert_filter_state(ResponseScreening::ScreenStructured);
-        }
-
-        #[cfg(feature = "openai-responses")]
-        if self.phase.tool_results {
-            match local_tool_guardrail_messages(&ctx.extensions, DEFAULT_MAX_BODY_BYTES) {
-                Ok(messages) if !messages.is_empty() => {
-                    return self.evaluate_local_tool_results(ctx, messages).await;
-                },
-                Err(error) => {
-                    return record_local_tool_evaluation_failure(ctx, &error.to_string());
-                },
-                Ok(_) => {},
-            }
-        }
-        let Some(bytes) = body.as_ref() else {
-            return Ok(FilterAction::Continue);
-        };
-
-        if bytes.is_empty() {
-            return Ok(FilterAction::Continue);
-        }
-
-        if !self.phase.request {
-            // The current response-phase guardrail implementation cannot inspect a
-            // streamed response because SSE responses remain in streaming mode.
-            // Rather than let it stream through unevaluated, reject the request
-            // before the model is invoked.
-            if self.phase.response {
-                match requests_streaming(bytes) {
-                    Ok(true) => {
-                        return Ok(FilterAction::Reject(
-                            Rejection::status(422).with_body(STREAMING_RESPONSE_GUARDRAIL_ERROR),
-                        ));
-                    },
-                    Ok(false) => {},
-                    Err(_) => return Ok(FilterAction::Reject(Rejection::status(400))),
-                }
-            }
-            return Ok(FilterAction::Continue);
-        }
-
-        let request = parse_request(bytes)?;
-        if self.phase.response && stream_requested(request.stream.as_ref()) {
-            return Ok(FilterAction::Reject(
-                Rejection::status(422).with_body(STREAMING_RESPONSE_GUARDRAIL_ERROR),
-            ));
-        }
-
-        let operation = ctx
-            .extensions
-            .get::<AiOperationMatch>()
-            .copied()
-            .ok_or_else(|| -> FilterError {
-                "ai_guardrails: request extraction requires an ai_operation match".into()
-            })?;
-        let (messages, locations) = extract_with_locations(operation, GuardrailMessageDirection::Request, bytes)
-            .map_err(|error| -> FilterError { format!("ai_guardrails: {error}").into() })?;
-        let runtime = self.callout_runtime(ctx);
-        let result = self
-            .evaluate(messages, GuardPhase::Request, &runtime, !supports_chat_redaction(ctx))
-            .await?;
-        record_verdict(ctx, body, result, GuardPhase::Request, &locations)
+        self.on_request_body_catalog(ctx, body).await
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        if self.phase.response {
+        if self.runtime.any_response_phase {
             BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
         } else {
             BodyAccess::None
@@ -546,79 +1192,16 @@ impl HttpFilter for AiGuardrailsFilter {
         BodyMode::Stream
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keeps response evaluation and fail-closed mapping together"
-    )]
     fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        if !end_of_stream || !self.phase.response {
+        if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
-
-        if ctx.get_filter_state::<ResponseScreening>() == Some(&ResponseScreening::Skip) {
-            return Ok(FilterAction::Continue);
-        }
-
-        // Only evaluate when the body was fully buffered (StreamBuffer).
-        // SSE / streaming responses stay in Stream mode and are not evaluated.
-        if !matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. }) {
-            tracing::debug!("ai_guardrails: skipping response-phase evaluation (body not buffered)");
-            return Ok(FilterAction::Continue);
-        }
-
-        let Some(bytes) = body.as_ref() else {
-            return Ok(FilterAction::Continue);
-        };
-
-        if bytes.is_empty() {
-            return Ok(FilterAction::Continue);
-        }
-
-        let evaluation = ctx
-            .extensions
-            .get::<AiOperationMatch>()
-            .copied()
-            .ok_or_else(|| -> FilterError {
-                "ai_guardrails: response extraction requires an ai_operation match".into()
-            })
-            .and_then(|operation| {
-                extract_with_locations(operation, GuardrailMessageDirection::Response, bytes)
-                    .map_err(|error| -> FilterError { format!("ai_guardrails: {error}").into() })
-            })
-            .and_then(|(messages, locations)| {
-                let handle = tokio::runtime::Handle::current();
-                let runtime = self.callout_runtime(ctx);
-                // `on_response_body` is sync (Pingora constraint); use `block_in_place`
-                // to bridge into async. See #51 for the plan to make this truly async.
-                tokio::task::block_in_place(|| {
-                    handle.block_on(self.evaluate(
-                        messages,
-                        GuardPhase::Response,
-                        &runtime,
-                        !supports_chat_redaction(ctx),
-                    ))
-                })
-                .map(|result| (result, locations))
-            });
-
-        match evaluation {
-            Ok((result, locations)) => record_verdict(ctx, body, result, GuardPhase::Response, &locations),
-            Err(e) => {
-                tracing::error!(error = %e, "ai_guardrails: response-phase evaluation failed");
-                replace_body_with_error(
-                    body,
-                    &format!("Guardrail evaluation failed: {e}"),
-                    "guardrail_error",
-                    "evaluation_failed",
-                );
-                Ok(FilterAction::Continue)
-            },
-        }
+        self.on_response_body_catalog(ctx, body)
     }
 }
 
@@ -695,62 +1278,71 @@ fn resolve_subrequest_depth(iteration_state_depth: Option<u8>, headers: &http::H
 /// Bound the provider timeout by the enclosing IRR deadline, when present.
 fn effective_callout_deadline(
     now: Instant,
-    callout_timeout: std::time::Duration,
+    callout_timeout: Duration,
     iteration_deadline: Option<Instant>,
 ) -> Instant {
     let provider_deadline = now.checked_add(callout_timeout).unwrap_or(now);
     iteration_deadline.map_or(provider_deadline, |deadline| provider_deadline.min(deadline))
 }
 
-/// Record the provider verdict in `ctx.filter_results` and map it to
-/// the corresponding [`FilterAction`].
-fn record_verdict(
-    ctx: &mut HttpFilterContext<'_>,
-    body: &mut Option<Bytes>,
-    result: GuardResult,
-    phase: GuardPhase,
-    locations: &GuardrailTextLocations,
-) -> Result<FilterAction, FilterError> {
-    let verdict = result.status_label();
-    let phase_label = phase.label();
-    set_verdict(ctx, verdict)?;
-
-    match result {
-        GuardResult::Pass => {
-            tracing::debug!(verdict, phase = phase_label, "ai_guardrails: verdict");
-            Ok(FilterAction::Continue)
-        },
-        GuardResult::Block { reason } => Ok(enforce_block(body, reason, phase, verdict)),
-        GuardResult::Redact { replacements, reason } => {
-            tracing::warn!(verdict, phase = phase_label, %reason, "ai_guardrails: verdict");
-            if supports_chat_redaction(ctx) {
-                return Ok(apply_redaction(body, replacements, phase));
-            }
-            Ok(apply_native_redaction(ctx, body, replacements, phase, locations))
-        },
-    }
-}
-
-/// Apply a native rewrite or enforce a failure before the original is released.
+/// Apply one check's redaction, returning `Err(terminal_action)` whenever
+/// redaction fails so sequential execution short-circuits instead of feeding
+/// an `evaluation_failed` body into subsequent checks.
 #[expect(
     clippy::too_many_lines,
-    reason = "validates and commits one native guardrail verdict"
+    reason = "handles both Chat Completions and protocol-native redaction fail-closed"
 )]
-fn apply_native_redaction(
+#[expect(
+    clippy::allow_attributes,
+    reason = "cognitive_complexity only fires when tracing's log feature is enabled"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "tracing macros expand larger when tracing's log feature is enabled"
+)]
+fn apply_redaction_checked(
     ctx: &HttpFilterContext<'_>,
     body: &mut Option<Bytes>,
     replacements: Vec<MessageRedaction>,
     phase: GuardPhase,
     locations: &GuardrailTextLocations,
-) -> FilterAction {
+) -> Result<(), FilterAction> {
+    if supports_chat_redaction(ctx) {
+        return match phase {
+            GuardPhase::Request => {
+                if let Err(error) = apply_request_redaction(body, replacements) {
+                    tracing::error!(%error, "ai_guardrails: request-phase redaction failed");
+                    return Err(FilterAction::Reject(
+                        Rejection::status(502).with_body(format!("Guardrail redaction failed: {error}")),
+                    ));
+                }
+                Ok(())
+            },
+            GuardPhase::Response => {
+                if let Err(error) = apply_response_redaction(body, replacements) {
+                    tracing::error!(%error, "ai_guardrails: response-phase redaction failed");
+                    replace_body_with_error(
+                        body,
+                        &format!("Guardrail redaction failed: {error}"),
+                        "guardrail_error",
+                        "evaluation_failed",
+                    );
+                    return Err(FilterAction::Continue);
+                }
+                Ok(())
+            },
+        };
+    }
+
     if phase == GuardPhase::Response
-        && ctx.get_filter_state::<ResponseScreening>() == Some(&ResponseScreening::ScreenStructured)
+        && response_screening(ctx) == Some(ResponseScreening::ScreenStructured)
         && replacements
             .iter()
             .any(|replacement| !locations.is_refusal(replacement.index))
     {
-        return reject_native_redaction(body, phase);
+        return Err(reject_native_redaction(body, phase));
     }
+
     let rewritten = body.as_ref().ok_or("missing body").and_then(|bytes| {
         redact_native_body(
             bytes,
@@ -764,18 +1356,44 @@ fn apply_native_redaction(
                 if phase == GuardPhase::Request {
                     serialized.commit(body, "ai_guardrails", "content");
                 } else {
-                    // Bytes shares the serialized allocation with the response body.
                     *body = Some(serialized.as_bytes().clone());
                 }
-                FilterAction::Continue
+                Ok(())
             },
-            _ => reject_native_redaction(body, phase),
+            _ => Err(reject_native_redaction(body, phase)),
         },
         Err(error) => {
             tracing::error!(phase = phase.label(), %error, "ai_guardrails: native rewrite failed");
-            reject_native_redaction(body, phase)
+            Err(reject_native_redaction(body, phase))
         },
     }
+}
+
+/// Build an OpenAI-style JSON rejection with `Content-Type: application/json`.
+fn json_rejection(status: u16, message: &str, error_type: &str, code: &str) -> Rejection {
+    Rejection::status(status)
+        .with_header("content-type", "application/json")
+        .with_body(error_document(message, error_type, code))
+}
+
+/// Fail-closed `403 guardrail_unavailable` rejection for unknown or unavailable catalog checks.
+fn guardrail_unavailable_rejection() -> Rejection {
+    json_rejection(
+        403,
+        "Selected guardrails are unavailable",
+        "guardrail_unavailable",
+        "guardrail_unavailable",
+    )
+}
+
+/// Fail-closed `422` rejection when guardrails are selected for an unsupported API operation.
+fn unsupported_operation_rejection() -> Rejection {
+    json_rejection(
+        422,
+        "Guardrails are not supported for this API operation",
+        "unsupported_operation",
+        "unsupported_guardrail_operation",
+    )
 }
 
 /// Require the trusted Chat operation before interpreting redaction indices as Chat indices.
@@ -797,42 +1415,6 @@ fn reject_native_redaction(body: &mut Option<Bytes>, phase: GuardPhase) -> Filte
         GuardPhase::Request => FilterAction::Reject(Rejection::status(502).with_body(message)),
         GuardPhase::Response => {
             replace_body_with_error(body, message, "guardrail_error", "evaluation_failed");
-            FilterAction::Continue
-        },
-    }
-}
-
-/// Rewrite the buffered body with each `NeMo` masked turn and continue.
-///
-/// Request-phase framing is repaired by core via `mutated_request_body_len`.
-/// A request rewrite that cannot be applied is rejected with HTTP 502.
-/// Returning an error would let `failure_mode: open` forward the original text.
-///
-/// Response headers stay committed, except `Content-Length`, which
-/// `on_response` removes so core reframes the buffered body. A response
-/// rewrite that cannot be applied replaces the body with an `evaluation_failed`
-/// document at its natural size and keeps the original HTTP 200.
-fn apply_redaction(body: &mut Option<Bytes>, replacements: Vec<MessageRedaction>, phase: GuardPhase) -> FilterAction {
-    match phase {
-        GuardPhase::Request => {
-            if let Err(error) = apply_request_redaction(body, replacements) {
-                tracing::error!(%error, "ai_guardrails: request-phase redaction failed");
-                return FilterAction::Reject(
-                    Rejection::status(502).with_body(format!("Guardrail redaction failed: {error}")),
-                );
-            }
-            FilterAction::Continue
-        },
-        GuardPhase::Response => {
-            if let Err(error) = apply_response_redaction(body, replacements) {
-                tracing::error!(%error, "ai_guardrails: response-phase redaction failed");
-                replace_body_with_error(
-                    body,
-                    &format!("Guardrail redaction failed: {error}"),
-                    "guardrail_error",
-                    "evaluation_failed",
-                );
-            }
             FilterAction::Continue
         },
     }
@@ -1151,6 +1733,16 @@ fn request_body_parse_error(error: &serde_json::Error) -> FilterError {
     .into()
 }
 
+/// Reads the per-request response screening mode from either single-provider
+/// or catalog-mode filter state.
+pub(super) fn response_screening(ctx: &HttpFilterContext<'_>) -> Option<ResponseScreening> {
+    if let Some(screening) = ctx.get_filter_state::<ResponseScreening>() {
+        return Some(*screening);
+    }
+    ctx.get_filter_state::<ActiveCatalogSelection>()
+        .map(|active| active.screening)
+}
+
 /// Whether the response is model output the response phase must screen: a 2xx
 /// answer to a request that carried a body.
 ///
@@ -1158,7 +1750,7 @@ fn request_body_parse_error(error: &serde_json::Error) -> FilterError {
 /// statuses carry upstream diagnostics rather than a completion.
 fn response_is_model_output(ctx: &HttpFilterContext<'_>) -> bool {
     let request_had_body = matches!(
-        ctx.get_filter_state::<ResponseScreening>(),
+        response_screening(ctx),
         Some(ResponseScreening::Screen | ResponseScreening::ScreenStructured)
     );
     let success = ctx
